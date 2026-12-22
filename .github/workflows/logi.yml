@@ -1,0 +1,23 @@
+name: Logi od graczy
+on:
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch:
+  push:
+    paths: [".github/**"]
+permissions:
+  contents: read
+  issues: write
+concurrency: logi
+jobs:
+  zbierz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - run: python3 .github/logi.py
+        env:
+          BOX: https://ntfy.sh/barelyairworthy-log-7831420b07ee
+          GITHUB_TOKEN: ${{ github.token }}
