@@ -4,6 +4,7 @@
 -- Bezprzewodowe glosniki: drugi komputer + Speaker + Wireless/Ender Modem i "muzyka glosnik"
 
 local ARGS = { ... }
+local VERSION = 6
 
 local dfpwm = require("cc.audio.dfpwm")
 
@@ -22,6 +23,7 @@ local RATE = 48000
 local CHUNK_T = CHUNK * 8 / RATE     -- sekundy w paczce
 local AHEAD, BEHIND = 900, 300       -- ile paczek trzymac w pamieci
 local BANDS, SLICES = 8, 8
+local LEAD = 1                       -- sekundy na przygotowanie bezprzewodowych glosnikow przed startem
 local CHANNEL = 4207                 -- kanal bezprzewodowych glosnikow
 
 local THEMES = {
@@ -154,7 +156,7 @@ local function remotes()
   return n
 end
 local function send(msg)
-  msg.craftify = true
+  msg.craftify, msg.v = true, VERSION
   for _, m in ipairs(modems) do pcall(m.transmit, CHANNEL, CHANNEL, msg) end
 end
 local function silence()
@@ -244,7 +246,7 @@ local function setLoop()
   for i, v in ipairs(LOOPS) do if v == cfg.loop then cfg.loop = LOOPS[i % 3 + 1] break end end
   save()
 end
-local function setVolume(v) cfg.volume = clamp(math.floor(v * 20 + .5) / 20, 0, 3) S.muted = false save() end
+local function setVolume(v) cfg.volume = clamp(math.floor(v * 20 + .5) / 20, 0, 3) S.muted = false save() send({ kind = "volume", volume = cfg.volume }) end
 local function setMute()
   S.muted = not S.muted
   if S.cur and not S.paused then cut(curPos()) end      -- od razu, bez czekania na bufor
@@ -575,6 +577,8 @@ local function push(buf, gen)
   return S.gen == gen
 end
 
+-- Wszystkie glosniki graja wedlug jednej osi czasu: base = chwila, w ktorej zaczyna sie sekunda 0 utworu.
+-- Bezprzewodowe dostaja dzwiek z wyprzedzeniem, a potem wszyscy ruszaja na jeden sygnal "go".
 local function playTrack(t)
   local gen = S.gen
   sleep(.1)                     -- glosnik musi zdazyc wykonac stop()
@@ -582,13 +586,25 @@ local function playTrack(t)
   local idx = math.floor(S.pos / CHUNK_T)
   local skip = math.floor((S.pos - idx * CHUNK_T) * RATE)
   local dec, warm = dfpwm.make_decoder(), idx > 0
+  local sent, first, base = idx - 1, true, nil
+  local function share()        -- wyslij do 3 paczek naprzod
+    for i = math.max(sent + 1, idx), idx + 3 do
+      if not t.chunks[i] then break end
+      send({ kind = "play", gen = gen, idx = i, data = t.chunks[i], before = i == idx and i > 0 and t.chunks[i - 1] or nil,
+        skip = i == idx and skip or 0, base = base, wait = first, volume = S.muted and 0 or cfg.volume })
+      sent = i
+    end
+  end
   while S.gen == gen and S.cur == t and not S.paused do
     t.need = idx
     local data = t.chunks[idx]
     if data and (#speakers > 0 or remotes() > 0) then
       S.buffering = false
-      local before = warm and t.chunks[idx - 1] or nil
-      if before then dec(before) end
+      local at = now() + LEAD
+      local group = remotes() > 0
+      if first and group then base = at - idx * CHUNK_T - skip / RATE end
+      share()
+      if warm and t.chunks[idx - 1] then dec(t.chunks[idx - 1]) end
       warm = false
       local buf = dec(data)
       if skip > 0 then
@@ -598,10 +614,21 @@ local function playTrack(t)
       end
       if #buf > 0 then
         local bands = analyse(buf)
-        send({ kind = "play", gen = gen, data = data, before = before, skip = skip, at = math.max(now(), S.endT), volume = S.muted and 0 or cfg.volume })
+        if first and group then
+          while S.gen == gen and now() < at do sleep(.05) end
+          if S.gen ~= gen then return end
+          base = now() - idx * CHUNK_T - skip / RATE
+          send({ kind = "go", gen = gen, base = base })
+        end
         if not push(buf, gen) then return end
         local st, len = math.max(now(), S.endT), #buf / RATE
-        S.plan[#S.plan + 1] = { start = st, len = len, pos = idx * CHUNK_T + skip / RATE, bands = bands }
+        local from = idx * CHUNK_T + skip / RATE
+        if not base or math.abs(st - from - base) > .1 then    -- start albo przerwa w dzwieku: nowa os czasu
+          base = st - from
+          send({ kind = "base", gen = gen, base = base })
+        end
+        first = false
+        S.plan[#S.plan + 1] = { start = st, len = len, pos = from, bands = bands }
         if #S.plan > 6 then table.remove(S.plan, 1) end
         S.endT = st + len
       end
@@ -1321,7 +1348,7 @@ CMD.help = function()
   print("Wpisz tytul albo link (takze playliste).")
   print("/pause /next /prev /vol 0-3 /mute /loop")
   print("/shuffle /like /clear /seek 1:30 /first TYTUL")
-  print("/save NAZWA /load NAZWA /lists /quit")
+  print("/save NAZWA /load NAZWA /lists /update /quit")
 end
 CMD.pause, CMD.play = togglePause, togglePause
 CMD.next = function() nextTrack() end
@@ -1357,6 +1384,7 @@ CMD.lists = function()
   if not any then print("Brak list") end
 end
 CMD.quit = function() S.running = false end
+CMD.update = function() S.updateNow = true wake() print("Sprawdzam...") end
 
 local hist = {}
 local function consoleThread()
@@ -1399,6 +1427,31 @@ local function guard(fn)
   end
 end
 
+-- aktualizacja: pobiera nowa wersje ze strony HOME; true = plik na dysku sie zmienil
+local function programPath()
+  local me = "/" .. shell.getRunningProgram()
+  return me:find("wget") and "/muzyka.lua" or me
+end
+local function selfUpdate()
+  local ok, changed = pcall(function()
+    local code = httpGet(HOME, true)
+    if not code or #code < 20000 or code:sub(1, 11) ~= "-- CRAFTIFY" or not load(code) then return false end
+    local me, old = programPath(), nil
+    if fs.exists(me) then
+      local f = fs.open(me, "rb")
+      old = f.readAll()
+      f.close()
+    end
+    if old == code then return false end
+    local f = fs.open(me, "wb")
+    f.write(code)
+    f.close()
+    return true
+  end)
+  return ok and changed
+end
+local function restart() return shell.run(programPath(), table.unpack(ARGS)) end
+
 -- tryb glosnika: gra to, co nadaje glowny komputer
 local function satellite()
   findSpeakers()
@@ -1406,61 +1459,68 @@ local function satellite()
   if #speakers == 0 then return printError("Postaw Speaker przy tym komputerze") end
   if #modems == 0 then return printError("Zaloz Wireless albo Ender Modem na ten komputer") end
   pcall(function()                                                      -- gra dalej po restarcie
-    local me = "/" .. shell.getRunningProgram()
-    if me:find("wget") then           -- odpalone przez "wget run": zapisz sie na dysku
-      local code = httpGet(HOME)
-      if not code or #code < 1000 then return end
-      me = "/muzyka.lua"
-      local f = fs.open(me, "w")
-      f.write(code)
-      f.close()
-    end
     if not fs.exists("startup.lua") and not fs.exists("startup") then
       local f = fs.open("startup.lua", "w")
-      f.write(("shell.run(%q, 'glosnik')"):format(me))
+      f.write(("shell.run(%q, 'glosnik')"):format(programPath()))
       f.close()
     end
   end)
   term.clear()
   term.setCursorPos(1, 1)
-  print("CRAFTIFY: bezprzewodowy glosnik")
+  print("CRAFTIFY: bezprzewodowy glosnik, wersja " .. VERSION)
   print("Czekam na muzyke. Ctrl+T = koniec")
-  local queue, gen, dec, endT = {}, nil, nil, 0
+  local queue, gen, dec, last, base, endT, go = {}, nil, nil, nil, nil, 0, false
+  local heard, ask_, updated = 0, true, false
   local function listen()
     while true do
       local _, _, ch, _, m = os.pullEvent("modem_message")
-      if ch == CHANNEL and type(m) == "table" and m.craftify then
+      if ch == CHANNEL and type(m) == "table" and m.craftify and m.kind ~= "hi" then
+        heard = now()
+        if m.v ~= VERSION then ask_ = true end
         if m.kind == "stop" then
-          queue, gen, endT = {}, nil, 0
+          queue, gen, base, endT, go = {}, nil, nil, 0, false
           S.gen = S.gen + 1
           for _, s in ipairs(speakers) do pcall(s.stop) end
-          wake()
-        elseif m.kind == "play" and type(m.data) == "string" and #m.data > 0 then
+        elseif m.kind == "volume" then cfg.volume = clamp(tonumber(m.volume) or 1, 0, 3)
+        elseif m.kind == "play" and type(m.data) == "string" and #m.data > 0 and tonumber(m.idx) then
+          if gen ~= m.gen then gen, queue, dec, last, go, base = m.gen, {}, nil, nil, not m.wait, nil end
+          if m.base then base = m.base end
+          cfg.volume = clamp(tonumber(m.volume) or 1, 0, 3)
           queue[#queue + 1] = m
-          wake()
-        end
+        elseif (m.kind == "go" or m.kind == "base") and m.gen == gen and tonumber(m.base) then base, go = m.base, true end
+        wake()
       end
     end
   end
   local function play()
     while true do
-      local m = table.remove(queue, 1)
+      local m = base and table.remove(queue, 1)
       if not m then os.pullEvent("craftify_wake")
       else
         local mine, skip = S.gen, tonumber(m.skip) or 0
-        if gen ~= m.gen then gen, dec = m.gen, dfpwm.make_decoder() if m.before then dec(m.before) end end
+        if not dec or last ~= m.idx - 1 then
+          dec = dfpwm.make_decoder()
+          if m.before then dec(m.before) end
+        end
+        last = m.idx
         local buf = dec(m.data)
-        if skip > 0 then
+        local from = m.idx * CHUNK_T
+        while not go and S.gen == mine and now() < base + from + skip / RATE + .3 do os.pullEvent() end
+        go = true
+        -- kiedy ta paczka ma zagrac, a kiedy moze
+        local due = base + from + skip / RATE
+        if endT <= now() then while S.gen == mine and now() < due - .03 do sleep(.05) end end
+        local err = math.max(endT, now()) - due
+        local quiet = 0
+        if err > .1 then skip = skip + math.floor(err * RATE)          -- spozniony: przeskocz
+        elseif err < -.1 then quiet = math.floor(math.min(1, -err) * RATE) end  -- za szybko: poczekaj
+        if skip > 0 or quiet > 0 then
           local b = {}
+          for i = 1, quiet do b[i] = 0 end
           for i = skip + 1, #buf do b[#b + 1] = buf[i] end
           buf = b
         end
-        local at = tonumber(m.at) or 0
-        if endT < now() and at > now() then sleep(at - now()) end       -- dolacza w rytm
-        if #buf > 0 and S.gen == mine and at + #buf / RATE > now() then
-          cfg.volume = clamp(tonumber(m.volume) or 1, 0, 3)
-          if push(buf, mine) then endT = math.max(now(), endT) + #buf / RATE end
-        end
+        if #buf > 0 and S.gen == mine and push(buf, mine) then endT = math.max(now(), endT) + #buf / RATE end
       end
     end
   end
@@ -1473,9 +1533,26 @@ local function satellite()
       if ev == "peripheral" or ev == "peripheral_detach" then findSpeakers() findModems() wake() end
     end
   end
-  local _, e = pcall(parallel.waitForAny, guard(listen), guard(play), guard(hello), guard(plug))
+  local function updates()       -- co 10 minut i gdy glowny komputer ma inna wersje; nigdy w trakcie grania
+    local lastTry = now()
+    ask_ = false
+    while true do
+      sleep(5)
+      local since = now() - lastTry
+      if (since > 600 or ask_ and since > 60) and now() - heard > 8 then
+        lastTry, ask_ = now(), false
+        if selfUpdate() then updated, S.running = true, false return end
+      end
+    end
+  end
+  local _, e = pcall(parallel.waitForAny, guard(listen), guard(play), guard(hello), guard(plug), guard(updates))
   for _, s in ipairs(speakers) do pcall(s.stop) end
+  if updated then return restart() end
   if not tostring(e):find("Terminated") then printError(e) end
+end
+if http then
+  print("Sprawdzam aktualizacje...")
+  if selfUpdate() then print("Nowa wersja pobrana") return restart() end
 end
 if ARGS[1] == "glosnik" then return satellite() end
 
@@ -1485,7 +1562,20 @@ if not http or not http.websocket then
 end
 math.randomseed(os.epoch("utc") % 2147483647)
 load_()
-local ok, err = pcall(parallel.waitForAny, guard(netThread), guard(playThread), guard(artThread), guard(uiThread), guard(consoleThread))
+-- co 10 minut; gdy cos gra, czeka z aktualizacja na koniec
+local function updateThread()
+  local lastTry = now()
+  while true do
+    sleep(2)
+    if S.updateNow or (now() - lastTry > 600 and not S.cur and #S.queue == 0) then
+      local forced = S.updateNow
+      lastTry, S.updateNow = now(), nil
+      if selfUpdate() then S.restart, S.running = true, false return end
+      if forced then toast("Masz najnowsza wersje (" .. VERSION .. ")") end
+    end
+  end
+end
+local ok, err = pcall(parallel.waitForAny, guard(updateThread), guard(netThread), guard(playThread), guard(artThread), guard(uiThread), guard(consoleThread))
 silence()
 closeWs()
 save()
@@ -1498,4 +1588,5 @@ if mon then
 end
 term.setTextColor(colors.white)
 if not ok and not tostring(err):find("Terminated") then printError(err) end
+if S.restart then return restart() end
 print("Do uslyszenia!")
