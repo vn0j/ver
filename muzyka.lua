@@ -4,7 +4,7 @@
 -- Bezprzewodowe glosniki: drugi komputer + Speaker + Wireless/Ender Modem i "muzyka glosnik"
 
 local ARGS = { ... }
-local VERSION = 8
+local VERSION = 9
 
 local dfpwm = require("cc.audio.dfpwm")
 
@@ -269,7 +269,7 @@ end
 local lastSession
 local function saveSession()
   pcall(function()
-    local d = { pos = math.floor(curPos()), paused = S.paused, playing = S.cur ~= nil, items = {} }
+    local d = { pos = math.floor(curPos()), paused = S.paused, playing = S.cur ~= nil, remotes = remotes(), items = {} }
     local function one(t) if t and not t.err then d.items[#d.items + 1] = { q = utf(t.q), title = utf(t.title), id = t.vid } end end
     one(S.cur)
     for _, t in ipairs(S.queue) do one(t) end
@@ -300,6 +300,7 @@ local function loadSession()
         S.pos, S.paused = math.max(0, tonumber(d.pos) or 0), d.paused == true
         S.cur.need = math.floor(S.pos / CHUNK_T)
       end
+      S.waitFor, S.waitTill = tonumber(d.remotes) or 0, now() + 12     -- poczekaj, az glosniki tez wstana
       if S.cur or #S.queue > 0 then toast("Wczytano kolejke") end
       return
     end
@@ -622,26 +623,53 @@ end
 
 -- Wszystkie glosniki graja wedlug jednej osi czasu: base = chwila, w ktorej zaczyna sie sekunda 0 utworu.
 -- Bezprzewodowe dostaja dzwiek z wyprzedzeniem, a potem wszyscy ruszaja na jeden sygnal "go".
-local lastSync = 0
+-- Lag serwera: gdy tick trwa za dlugo, dzwiek u graczy moze sie urwac. Wtedy: wieksze paczki (mniej miejsc,
+-- w ktorych lag moze zaszkodzic) i wspolne wyrownanie, ale dopiero gdy serwer sie uspokoi.
+local lastSync, lastLag, wantSync = 0, 0, false
+local function lagThread()
+  while true do
+    local a = now()
+    sleep(.25)
+    local b = now()
+    if b - a > .5 then lastLag = b end
+    if wantSync and b - lastLag > 2 and b - lastSync > 10 and S.cur and not S.paused and #S.plan > 0 then
+      wantSync, lastSync = false, b
+      cut(curPos())
+    end
+  end
+end
 local function playTrack(t)
   local gen = S.gen
   sleep(.1)                     -- glosnik musi zdazyc wykonac stop()
+  while S.waitFor and S.gen == gen do
+    if remotes() >= S.waitFor or now() > S.waitTill then S.waitFor = nil else sleep(.25) end
+  end
   if S.gen ~= gen then return end
+  wantSync = false
   local idx = math.floor(S.pos / CHUNK_T)      -- zawsze od pelnej paczki: krotka pierwsza paczka = dziura w dzwieku u graczy
   local dec, warm = dfpwm.make_decoder(), idx > 0
-  local sent, first, base = idx - 1, true, nil
-  local function share()        -- wyslij do 3 paczek naprzod
-    for i = math.max(sent + 1, idx), idx + 3 do
-      if not t.chunks[i] then break end
-      send({ kind = "play", gen = gen, idx = i, data = t.chunks[i], before = i == idx and i > 0 and t.chunks[i - 1] or nil,
+  local first, base, lastLen = true, nil, 0
+  local blocks, sent = {}, idx                 -- blok = kilka paczek naraz; wszyscy dostaja te same bloki
+  local function share()
+    while #blocks < 3 do
+      local n = (sent == idx and first) and 1 or now() - lastLag < 300 and 4 or 2
+      if t.total then n = math.min(n, t.total - sent) end
+      local parts = {}
+      for i = sent, sent + n - 1 do
+        if not t.chunks[i] then break end
+        parts[#parts + 1] = t.chunks[i]
+      end
+      if #parts == 0 or #parts < n and #blocks > 0 then break end
+      local m = { idx = sent, n = #parts, data = table.concat(parts) }
+      send({ kind = "play", gen = gen, idx = m.idx, n = m.n, data = m.data, before = first and #blocks == 0 and t.chunks[sent - 1] or nil,
         base = base, wait = first, volume = S.muted and 0 or cfg.volume })
-      sent = i
+      blocks[#blocks + 1] = m
+      sent = sent + m.n
     end
   end
   while S.gen == gen and S.cur == t and not S.paused do
     t.need = idx
-    local data = t.chunks[idx]
-    if data and (#speakers > 0 or remotes() > 0) then
+    if (#blocks > 0 or t.chunks[idx]) and (#speakers > 0 or remotes() > 0) then
       S.buffering = false
       local group, at = remotes() > 0, 0
       -- serwer budzi wszystkie komputery w tym samym ticku, wiec start w polowie miedzy tickami = ten sam tick dla kazdego
@@ -653,9 +681,15 @@ local function playTrack(t)
       share()
       if warm and t.chunks[idx - 1] then dec(t.chunks[idx - 1]) end
       warm = false
-      local buf = dec(data)
+      local m = table.remove(blocks, 1)
+      local buf = dec(m.data)
       if #buf > 0 then
-        local bands = analyse(buf)
+        local bands = {}
+        for k = 0, m.n - 1 do
+          local part = {}
+          for i = 1, math.min(CHUNK_T * RATE, #buf - k * CHUNK_T * RATE) do part[i] = buf[k * CHUNK_T * RATE + i] end
+          if #part > 0 then bands[k + 1] = analyse(part) end
+        end
         if first and group then
           while S.gen == gen and now() < at do sleep(.05) end
           if S.gen ~= gen then return end
@@ -663,26 +697,33 @@ local function playTrack(t)
           send({ kind = "go", gen = gen, base = base })
         end
         if not push(buf, gen) then return end
-        if not first and group and now() > S.endT + .03 and now() - lastSync > 15 then   -- przerwa (lag): wszyscy od nowa razem
-          lastSync = now()
-          return cut(idx * CHUNK_T)
+        -- push wraca, gdy serwer wyslal poprzedni blok; jesli zrobil to za pozno, u graczy byla dziura
+        local hole = first and 0 or now() - (S.endT - lastLen)
+        if hole > .08 and #speakers > 0 then
+          S.endT = S.endT + hole
+          for _, e in ipairs(S.plan) do if e.start + e.len > now() then e.start = e.start + hole end end
+          if hole > .15 then lastLag = now() wantSync = group end
         end
         local st, len = math.max(now(), S.endT), #buf / RATE
-        local from = idx * CHUNK_T
-        if not base or math.abs(st - from - base) > .03 then    -- start albo przerwa w dzwieku: nowa os czasu
-          base = st - from
+        if not base or math.abs(st - idx * CHUNK_T - base) > .02 then
+          base = st - idx * CHUNK_T
           send({ kind = "base", gen = gen, base = base })
         end
-        first = false
-        S.plan[#S.plan + 1] = { start = st, len = len, pos = from, bands = bands }
-        if #S.plan > 6 then table.remove(S.plan, 1) end
+        first, lastLen = false, len
+        for k = 0, #bands - 1 do
+          S.plan[#S.plan + 1] = { start = st + k * CHUNK_T, len = math.min(CHUNK_T, len - k * CHUNK_T), pos = (idx + k) * CHUNK_T, bands = bands[k + 1] }
+        end
+        while #S.plan > 14 do table.remove(S.plan, 1) end
         S.endT = st + len
       end
-      idx = idx + 1
+      idx = idx + m.n
       wake()
     elseif t.total and idx >= t.total then
       while now() < S.endT and S.gen == gen do sleep(.1) end
-      if S.gen == gen then nextTrack(true) end
+      if S.gen == gen then
+        nextTrack(true)
+        if S.updateReady then S.restart, S.running = true, false wake() end    -- aktualizacja miedzy piosenkami
+      end
       return
     else
       if now() > S.endT then S.buffering = true end
@@ -691,7 +732,7 @@ local function playTrack(t)
   end
 end
 local function playThread()
-  while true do
+  while S.running do
     local t = S.cur
     if t and t.id and not S.paused then if t.full then remember(t) end playTrack(t) else os.pullEvent("craftify_wake") end
   end
@@ -1378,10 +1419,7 @@ local function uiThread()
       end
     elseif ev == "modem_message" and x == CHANNEL and type(msg) == "table" and msg.craftify and msg.kind == "hi" and msg.id then
       -- glosnik dolaczyl w trakcie albo zgubil rytm: wszyscy ruszaja razem od nowa, w tym samym ticku
-      if msg.sync and S.cur and not S.paused and #S.plan > 0 and now() - lastSync > 20 then
-        lastSync = now()
-        cut(curPos())
-      end
+      if msg.sync then wantSync = true end
       if not remote[msg.id] then wake() end
       remote[msg.id] = now()
     elseif ev == "monitor_resize" or ev == "peripheral" or ev == "peripheral_detach" then
@@ -1435,7 +1473,7 @@ CMD.lists = function()
   if not any then print("Brak list") end
 end
 CMD.quit = function() S.running = false end
-CMD.sync = function() if S.cur then cut(curPos()) toast("Wyrownuje glosniki") end end
+CMD.sync = function() if S.cur then lastSync = now() cut(curPos()) toast("Wyrownuje glosniki") end end
 CMD.update = function() S.updateNow = true wake() print("Sprawdzam...") end
 
 local hist = {}
@@ -1526,7 +1564,7 @@ local function satellite()
   print("CRAFTIFY: bezprzewodowy glosnik, wersja " .. VERSION)
   print("Czekam na muzyke. Ctrl+T = koniec")
   local queue, gen, dec, last, base, endT, go = {}, nil, nil, nil, nil, 0, false
-  local heard, ask_, updated, off = 0, true, false, false
+  local heard, ask_, updated, lastLen = 0, true, false, 0
   local function listen()
     while true do
       local _, _, ch, _, m = os.pullEvent("modem_message")
@@ -1534,9 +1572,10 @@ local function satellite()
         heard = now()
         if m.v ~= VERSION then ask_ = true end
         if m.kind == "stop" then
-          queue, gen, base, endT, go, off = {}, nil, nil, 0, false, false
+          queue, gen, base, endT, go, lastLen = {}, nil, nil, 0, false, 0
           S.gen = S.gen + 1
           for _, s in ipairs(speakers) do pcall(s.stop) end
+        elseif m.kind == "restart" then updated, S.running = true, false return
         elseif m.kind == "volume" then cfg.volume = clamp(tonumber(m.volume) or 1, 0, 3)
         elseif m.kind == "play" and type(m.data) == "string" and #m.data > 0 and tonumber(m.idx) then
           if gen ~= m.gen then gen, queue, dec, last, go, base = m.gen, {}, nil, nil, not m.wait, nil end
@@ -1554,37 +1593,45 @@ local function satellite()
       if not m then os.pullEvent("craftify_wake")
       else
         local mine = S.gen
-        if not dec or last ~= m.idx - 1 then
+        if not dec or last ~= m.idx then
           dec = dfpwm.make_decoder()
           if m.before then dec(m.before) end
         end
-        last = m.idx
+        last = m.idx + (tonumber(m.n) or 1)
         local buf = dec(m.data)
         local function due() return base + m.idx * CHUNK_T end
-        if endT > now() and go and math.abs(endT - due()) > .045 then    -- rozjechal sie: cisza i wejscie od nowa w rytm
-          for _, s in ipairs(speakers) do pcall(s.stop) end
-          endT = 0
-          sleep(.1)
+        local ask = false
+        if endT > now() and go and math.abs(endT - due()) > .045 then
+          sleep(.15)                                    -- moze poprawka od glownego jest juz w drodze
+          local err = base and math.abs(endT - due()) or 0
+          ask = err > .045
+          if err > .3 and S.gen == mine then            -- bardzo daleko: cisza i wejscie od nowa w rytm
+            for _, s in ipairs(speakers) do pcall(s.stop) end
+            endT, lastLen = 0, 0
+            sleep(.1)
+          end
         end
         local ok = S.gen == mine and base
         if ok and endT <= now() then
-          if go and now() > due() + .05 then ok = false       -- za pozno na te paczke: wejdz od nastepnej
-          else
-            while S.gen == mine and base and now() < due() do sleep(.05) end
-            ok = S.gen == mine and base
-            local late = ok and go and math.floor((now() - due()) * RATE) or 0
-            if late > 0 then
-              off = true
-              local b = {}
-              for i = late + 1, #buf do b[#b + 1] = buf[i] end
-              buf = b
-            end
+          lastLen = 0
+          while S.gen == mine and base and now() < due() do sleep(.05) end
+          ok = S.gen == mine and base
+          local late = ok and go and math.floor((now() - due()) * RATE) or 0
+          if late > #buf - RATE / 2 then ok = false       -- za pozno na ten blok: wejdz od nastepnego
+          elseif late > 0 then
+            ask = ask or late > RATE * .003
+            local b = {}
+            for i = late + 1, #buf do b[#b + 1] = buf[i] end
+            buf = b
           end
         end
-        if ok and #buf > 0 then
-          if push(buf, mine) then endT = math.max(now(), endT) + #buf / RATE end
-          if off and S.gen == mine then send({ kind = "hi", id = os.getComputerID(), sync = true }) end   -- az glowny wyrowna
+        if ok and #buf > 0 and push(buf, mine) then
+          local hole = lastLen > 0 and now() - (endT - lastLen) or 0      -- lag: poprzedni blok wyszedl za pozno
+          if hole > .08 then endT = endT + hole end
+          lastLen = #buf / RATE
+          endT = math.max(now(), endT) + lastLen
         end
+        if ask and S.gen == mine then send({ kind = "hi", id = os.getComputerID(), sync = true }) end   -- glowny wyrowna wszystkich
       end
     end
   end
@@ -1628,20 +1675,23 @@ math.randomseed(os.epoch("utc") % 2147483647)
 load_()
 loadSession()
 autostart()
--- co 10 minut; gdy cos gra, czeka z aktualizacja na koniec
+-- co 10 minut; nowa wersja pobiera sie w tle, a wszyscy restartuja sie razem dopiero po piosence
 local function updateThread()
   local lastTry = now()
   while true do
     sleep(2)
-    if S.updateNow or (now() - lastTry > 600 and not S.cur and #S.queue == 0) then
+    if S.updateNow or now() - lastTry > 600 then
       local forced = S.updateNow
       lastTry, S.updateNow = now(), nil
-      if selfUpdate() then S.restart, S.running = true, false return end
-      if forced then toast("Masz najnowsza wersje (" .. VERSION .. ")") end
+      if selfUpdate() then
+        S.updateReady = true
+        toast("Nowa wersja: wlaczy sie po tej piosence")
+      elseif forced and not S.updateReady then toast("Masz najnowsza wersje (" .. VERSION .. ")") end
     end
+    if S.updateReady and (not S.cur or S.paused) then S.restart, S.running = true, false return end
   end
 end
-local ok, err = pcall(parallel.waitForAny, guard(updateThread), guard(sessionThread), guard(netThread), guard(playThread), guard(artThread), guard(uiThread), guard(consoleThread))
+local ok, err = pcall(parallel.waitForAny, guard(updateThread), guard(lagThread), guard(sessionThread), guard(netThread), guard(playThread), guard(artThread), guard(uiThread), guard(consoleThread))
 saveSession()
 silence()
 closeWs()
@@ -1655,5 +1705,5 @@ if mon then
 end
 term.setTextColor(colors.white)
 if not ok and not tostring(err):find("Terminated") then printError(err) end
-if S.restart then return restart() end
+if S.restart then send({ kind = "restart" }) return restart() end
 print("Do uslyszenia!")
