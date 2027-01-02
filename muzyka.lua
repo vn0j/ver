@@ -15,6 +15,7 @@ local SERVERS = {
   "wss://youcube.madefor.cc/",
 }
 local IPOD = "https://ipod-2to6magyna-uc.a.run.app/?v=2.1"   -- serwer z github.com/terreng/computercraft-streaming-music
+local HOME = "https://raw.githubusercontent.com/vn0j/ver/main/muzyka.lua"
 local SAVE = "craftify.json"
 local CHUNK = 4096                   -- bajty w paczce (serwer YouCube)
 local RATE = 48000
@@ -1404,13 +1405,22 @@ local function satellite()
   findModems()
   if #speakers == 0 then return printError("Postaw Speaker przy tym komputerze") end
   if #modems == 0 then return printError("Zaloz Wireless albo Ender Modem na ten komputer") end
-  if not fs.exists("startup.lua") and not fs.exists("startup") then     -- gra dalej po restarcie
-    pcall(function()
-      local f = fs.open("startup.lua", "w")
-      f.write(("shell.run(%q, 'glosnik')"):format("/" .. shell.getRunningProgram()))
+  pcall(function()                                                      -- gra dalej po restarcie
+    local me = "/" .. shell.getRunningProgram()
+    if me:find("wget") then           -- odpalone przez "wget run": zapisz sie na dysku
+      local code = httpGet(HOME)
+      if not code or #code < 1000 then return end
+      me = "/muzyka.lua"
+      local f = fs.open(me, "w")
+      f.write(code)
       f.close()
-    end)
-  end
+    end
+    if not fs.exists("startup.lua") and not fs.exists("startup") then
+      local f = fs.open("startup.lua", "w")
+      f.write(("shell.run(%q, 'glosnik')"):format(me))
+      f.close()
+    end
+  end)
   term.clear()
   term.setCursorPos(1, 1)
   print("CRAFTIFY: bezprzewodowy glosnik")
