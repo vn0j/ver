@@ -4,7 +4,7 @@
 -- Bezprzewodowe glosniki: drugi komputer + Speaker + Wireless/Ender Modem i "muzyka glosnik"
 
 local ARGS = { ... }
-local VERSION = 7
+local VERSION = 8
 
 local dfpwm = require("cc.audio.dfpwm")
 
@@ -622,19 +622,19 @@ end
 
 -- Wszystkie glosniki graja wedlug jednej osi czasu: base = chwila, w ktorej zaczyna sie sekunda 0 utworu.
 -- Bezprzewodowe dostaja dzwiek z wyprzedzeniem, a potem wszyscy ruszaja na jeden sygnal "go".
+local lastSync = 0
 local function playTrack(t)
   local gen = S.gen
   sleep(.1)                     -- glosnik musi zdazyc wykonac stop()
   if S.gen ~= gen then return end
-  local idx = math.floor(S.pos / CHUNK_T)
-  local skip = math.floor((S.pos - idx * CHUNK_T) * RATE)
+  local idx = math.floor(S.pos / CHUNK_T)      -- zawsze od pelnej paczki: krotka pierwsza paczka = dziura w dzwieku u graczy
   local dec, warm = dfpwm.make_decoder(), idx > 0
   local sent, first, base = idx - 1, true, nil
   local function share()        -- wyslij do 3 paczek naprzod
     for i = math.max(sent + 1, idx), idx + 3 do
       if not t.chunks[i] then break end
       send({ kind = "play", gen = gen, idx = i, data = t.chunks[i], before = i == idx and i > 0 and t.chunks[i - 1] or nil,
-        skip = i == idx and skip or 0, base = base, wait = first, volume = S.muted and 0 or cfg.volume })
+        base = base, wait = first, volume = S.muted and 0 or cfg.volume })
       sent = i
     end
   end
@@ -643,30 +643,33 @@ local function playTrack(t)
     local data = t.chunks[idx]
     if data and (#speakers > 0 or remotes() > 0) then
       S.buffering = false
-      local at = now() + LEAD
-      local group = remotes() > 0
-      if first and group then base = at - idx * CHUNK_T - skip / RATE end
+      local group, at = remotes() > 0, 0
+      -- serwer budzi wszystkie komputery w tym samym ticku, wiec start w polowie miedzy tickami = ten sam tick dla kazdego
+      if first and group then
+        sleep(.05)
+        at = now() + LEAD + .025
+        base = at - idx * CHUNK_T
+      end
       share()
       if warm and t.chunks[idx - 1] then dec(t.chunks[idx - 1]) end
       warm = false
       local buf = dec(data)
-      if skip > 0 then
-        local b2 = {}
-        for i = skip + 1, #buf do b2[#b2 + 1] = buf[i] end
-        buf = b2
-      end
       if #buf > 0 then
         local bands = analyse(buf)
         if first and group then
           while S.gen == gen and now() < at do sleep(.05) end
           if S.gen ~= gen then return end
-          base = now() - idx * CHUNK_T - skip / RATE
+          base = now() - idx * CHUNK_T
           send({ kind = "go", gen = gen, base = base })
         end
         if not push(buf, gen) then return end
+        if not first and group and now() > S.endT + .03 and now() - lastSync > 15 then   -- przerwa (lag): wszyscy od nowa razem
+          lastSync = now()
+          return cut(idx * CHUNK_T)
+        end
         local st, len = math.max(now(), S.endT), #buf / RATE
-        local from = idx * CHUNK_T + skip / RATE
-        if not base or math.abs(st - from - base) > .1 then    -- start albo przerwa w dzwieku: nowa os czasu
+        local from = idx * CHUNK_T
+        if not base or math.abs(st - from - base) > .03 then    -- start albo przerwa w dzwieku: nowa os czasu
           base = st - from
           send({ kind = "base", gen = gen, base = base })
         end
@@ -675,7 +678,7 @@ local function playTrack(t)
         if #S.plan > 6 then table.remove(S.plan, 1) end
         S.endT = st + len
       end
-      skip, idx = 0, idx + 1
+      idx = idx + 1
       wake()
     elseif t.total and idx >= t.total then
       while now() < S.endT and S.gen == gen do sleep(.1) end
@@ -1374,6 +1377,11 @@ local function uiThread()
         if x >= q[1] and x <= q[3] and y >= q[2] and y <= q[4] then q[5](x, y) break end
       end
     elseif ev == "modem_message" and x == CHANNEL and type(msg) == "table" and msg.craftify and msg.kind == "hi" and msg.id then
+      -- glosnik dolaczyl w trakcie albo zgubil rytm: wszyscy ruszaja razem od nowa, w tym samym ticku
+      if msg.sync and S.cur and not S.paused and #S.plan > 0 and now() - lastSync > 20 then
+        lastSync = now()
+        cut(curPos())
+      end
       if not remote[msg.id] then wake() end
       remote[msg.id] = now()
     elseif ev == "monitor_resize" or ev == "peripheral" or ev == "peripheral_detach" then
@@ -1391,7 +1399,7 @@ CMD.help = function()
   print("Wpisz tytul albo link (takze playliste).")
   print("/pause /next /prev /vol 0-3 /mute /loop")
   print("/shuffle /like /clear /seek 1:30 /first TYTUL")
-  print("/save NAZWA /load NAZWA /lists /update /quit")
+  print("/save NAZWA /load NAZWA /lists /sync /update /quit")
 end
 CMD.pause, CMD.play = togglePause, togglePause
 CMD.next = function() nextTrack() end
@@ -1427,6 +1435,7 @@ CMD.lists = function()
   if not any then print("Brak list") end
 end
 CMD.quit = function() S.running = false end
+CMD.sync = function() if S.cur then cut(curPos()) toast("Wyrownuje glosniki") end end
 CMD.update = function() S.updateNow = true wake() print("Sprawdzam...") end
 
 local hist = {}
@@ -1517,7 +1526,7 @@ local function satellite()
   print("CRAFTIFY: bezprzewodowy glosnik, wersja " .. VERSION)
   print("Czekam na muzyke. Ctrl+T = koniec")
   local queue, gen, dec, last, base, endT, go = {}, nil, nil, nil, nil, 0, false
-  local heard, ask_, updated = 0, true, false
+  local heard, ask_, updated, off = 0, true, false, false
   local function listen()
     while true do
       local _, _, ch, _, m = os.pullEvent("modem_message")
@@ -1525,7 +1534,7 @@ local function satellite()
         heard = now()
         if m.v ~= VERSION then ask_ = true end
         if m.kind == "stop" then
-          queue, gen, base, endT, go = {}, nil, nil, 0, false
+          queue, gen, base, endT, go, off = {}, nil, nil, 0, false, false
           S.gen = S.gen + 1
           for _, s in ipairs(speakers) do pcall(s.stop) end
         elseif m.kind == "volume" then cfg.volume = clamp(tonumber(m.volume) or 1, 0, 3)
@@ -1544,30 +1553,38 @@ local function satellite()
       local m = base and table.remove(queue, 1)
       if not m then os.pullEvent("craftify_wake")
       else
-        local mine, skip = S.gen, tonumber(m.skip) or 0
+        local mine = S.gen
         if not dec or last ~= m.idx - 1 then
           dec = dfpwm.make_decoder()
           if m.before then dec(m.before) end
         end
         last = m.idx
         local buf = dec(m.data)
-        local from = m.idx * CHUNK_T
-        while not go and S.gen == mine and now() < base + from + skip / RATE + .3 do os.pullEvent() end
-        go = true
-        -- kiedy ta paczka ma zagrac, a kiedy moze
-        local due = base + from + skip / RATE
-        if endT <= now() then while S.gen == mine and now() < due - .03 do sleep(.05) end end
-        local err = math.max(endT, now()) - due
-        local quiet = 0
-        if err > .1 then skip = skip + math.floor(err * RATE)          -- spozniony: przeskocz
-        elseif err < -.1 then quiet = math.floor(math.min(1, -err) * RATE) end  -- za szybko: poczekaj
-        if skip > 0 or quiet > 0 then
-          local b = {}
-          for i = 1, quiet do b[i] = 0 end
-          for i = skip + 1, #buf do b[#b + 1] = buf[i] end
-          buf = b
+        local function due() return base + m.idx * CHUNK_T end
+        if endT > now() and go and math.abs(endT - due()) > .045 then    -- rozjechal sie: cisza i wejscie od nowa w rytm
+          for _, s in ipairs(speakers) do pcall(s.stop) end
+          endT = 0
+          sleep(.1)
         end
-        if #buf > 0 and S.gen == mine and push(buf, mine) then endT = math.max(now(), endT) + #buf / RATE end
+        local ok = S.gen == mine and base
+        if ok and endT <= now() then
+          if go and now() > due() + .05 then ok = false       -- za pozno na te paczke: wejdz od nastepnej
+          else
+            while S.gen == mine and base and now() < due() do sleep(.05) end
+            ok = S.gen == mine and base
+            local late = ok and go and math.floor((now() - due()) * RATE) or 0
+            if late > 0 then
+              off = true
+              local b = {}
+              for i = late + 1, #buf do b[#b + 1] = buf[i] end
+              buf = b
+            end
+          end
+        end
+        if ok and #buf > 0 then
+          if push(buf, mine) then endT = math.max(now(), endT) + #buf / RATE end
+          if off and S.gen == mine then send({ kind = "hi", id = os.getComputerID(), sync = true }) end   -- az glowny wyrowna
+        end
       end
     end
   end
