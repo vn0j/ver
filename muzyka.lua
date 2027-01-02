@@ -4,7 +4,7 @@
 -- Bezprzewodowe glosniki: drugi komputer + Speaker + Wireless/Ender Modem i "muzyka glosnik"
 
 local ARGS = { ... }
-local VERSION = 6
+local VERSION = 7
 
 local dfpwm = require("cc.audio.dfpwm")
 
@@ -18,6 +18,7 @@ local SERVERS = {
 local IPOD = "https://ipod-2to6magyna-uc.a.run.app/?v=2.1"   -- serwer z github.com/terreng/computercraft-streaming-music
 local HOME = "https://raw.githubusercontent.com/vn0j/ver/main/muzyka.lua"
 local SAVE = "craftify.json"
+local SESSION = "craftify_kolejka.json"
 local CHUNK = 4096                   -- bajty w paczce (serwer YouCube)
 local RATE = 48000
 local CHUNK_T = CHUNK * 8 / RATE     -- sekundy w paczce
@@ -263,6 +264,48 @@ local function setSleep()
   S.sleepI = S.sleepI % #SLEEPS + 1
   S.sleepAt = SLEEPS[S.sleepI] > 0 and now() + SLEEPS[S.sleepI] * 60 or nil
 end
+
+-- kolejka przezywa wylaczenie programu i restart serwera
+local lastSession
+local function saveSession()
+  pcall(function()
+    local d = { pos = math.floor(curPos()), paused = S.paused, playing = S.cur ~= nil, items = {} }
+    local function one(t) if t and not t.err then d.items[#d.items + 1] = { q = utf(t.q), title = utf(t.title), id = t.vid } end end
+    one(S.cur)
+    for _, t in ipairs(S.queue) do one(t) end
+    local text = json(d)
+    if text == lastSession then return end
+    local f = fs.open(SESSION .. ".tmp", "w")       -- najpierw obok, zeby awaria nie zepsula pliku
+    f.write(text)
+    f.close()
+    if fs.exists(SESSION) then fs.delete(SESSION) end
+    fs.move(SESSION .. ".tmp", SESSION)
+    lastSession = text
+  end)
+end
+local function loadSession()
+  for _, name in ipairs({ SESSION, SESSION .. ".tmp" }) do
+    local ok, d = pcall(function()
+      local f = fs.open(name, "r")
+      local text = f.readAll()
+      f.close()
+      return textutils.unserializeJSON(text)
+    end)
+    if ok and type(d) == "table" and type(d.items) == "table" then
+      for _, e in ipairs(d.items) do
+        if type(e) == "table" and type(e.q) == "string" then S.queue[#S.queue + 1] = newTrack(e.q, e.title, e.id) end
+      end
+      if d.playing and #S.queue > 0 then
+        S.cur = table.remove(S.queue, 1)
+        S.pos, S.paused = math.max(0, tonumber(d.pos) or 0), d.paused == true
+        S.cur.need = math.floor(S.pos / CHUNK_T)
+      end
+      if S.cur or #S.queue > 0 then toast("Wczytano kolejke") end
+      return
+    end
+  end
+end
+local function sessionThread() while true do sleep(5) saveSession() end end
 
 ---------------------------------------------------------------- SIEC (YouCube)
 local ws
@@ -1452,19 +1495,23 @@ local function selfUpdate()
 end
 local function restart() return shell.run(programPath(), table.unpack(ARGS)) end
 
+-- wlacza sie sam po restarcie serwera (nie rusza cudzego startup)
+local function autostart()
+  pcall(function()
+    if fs.exists("startup.lua") or fs.exists("startup") then return end
+    local f = fs.open("startup.lua", "w")
+    f.write(("shell.run(%q%s)"):format(programPath(), ARGS[1] and ", 'glosnik'" or ""))
+    f.close()
+  end)
+end
+
 -- tryb glosnika: gra to, co nadaje glowny komputer
 local function satellite()
   findSpeakers()
   findModems()
   if #speakers == 0 then return printError("Postaw Speaker przy tym komputerze") end
   if #modems == 0 then return printError("Zaloz Wireless albo Ender Modem na ten komputer") end
-  pcall(function()                                                      -- gra dalej po restarcie
-    if not fs.exists("startup.lua") and not fs.exists("startup") then
-      local f = fs.open("startup.lua", "w")
-      f.write(("shell.run(%q, 'glosnik')"):format(programPath()))
-      f.close()
-    end
-  end)
+  autostart()
   term.clear()
   term.setCursorPos(1, 1)
   print("CRAFTIFY: bezprzewodowy glosnik, wersja " .. VERSION)
@@ -1562,6 +1609,8 @@ if not http or not http.websocket then
 end
 math.randomseed(os.epoch("utc") % 2147483647)
 load_()
+loadSession()
+autostart()
 -- co 10 minut; gdy cos gra, czeka z aktualizacja na koniec
 local function updateThread()
   local lastTry = now()
@@ -1575,7 +1624,8 @@ local function updateThread()
     end
   end
 end
-local ok, err = pcall(parallel.waitForAny, guard(updateThread), guard(netThread), guard(playThread), guard(artThread), guard(uiThread), guard(consoleThread))
+local ok, err = pcall(parallel.waitForAny, guard(updateThread), guard(sessionThread), guard(netThread), guard(playThread), guard(artThread), guard(uiThread), guard(consoleThread))
+saveSession()
 silence()
 closeWs()
 save()
