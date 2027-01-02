@@ -1,6 +1,9 @@
 -- CRAFTIFY: odtwarzacz muzyki z YouTube dla CC: Tweaked (Minecraft 1.21.1)
 -- Potrzebne: Advanced Computer, Advanced Monitor (najlepiej 5x3 lub wiekszy), 1+ Speaker, wlaczone HTTP.
 -- Wpisz tytul albo link w komputerze, steruj dotykiem na monitorze. Pomoc: /help
+-- Bezprzewodowe glosniki: drugi komputer + Speaker + Wireless/Ender Modem i "muzyka glosnik"
+
+local ARGS = { ... }
 
 local dfpwm = require("cc.audio.dfpwm")
 
@@ -17,6 +20,7 @@ local RATE = 48000
 local CHUNK_T = CHUNK * 8 / RATE     -- sekundy w paczce
 local AHEAD, BEHIND = 900, 300       -- ile paczek trzymac w pamieci
 local BANDS, SLICES = 8, 8
+local CHANNEL = 4207                 -- kanal bezprzewodowych glosnikow
 
 local THEMES = {
   { "Zielony", 0x1DB954 }, { "Rozowy", 0xFF4F9A }, { "Niebieski", 0x2E9BFF },
@@ -120,7 +124,26 @@ local function findSpeakers()
   speakers = ok and list or {}
   S.speakers = #speakers
 end
-local function silence() for _, s in ipairs(speakers) do pcall(s.stop) end end
+-- bezprzewodowe glosniki: kazdy to osobny komputer z programem "muzyka glosnik"
+local modems, remote = {}, {}
+local function findModems()
+  local ok, list = pcall(function() return { peripheral.find("modem", function(_, m) return m.isWireless() end) } end)
+  modems = ok and list or {}
+  for _, m in ipairs(modems) do pcall(m.open, CHANNEL) end
+end
+local function remotes()
+  local n = 0
+  for id, t in pairs(remote) do if now() - t > 12 then remote[id] = nil else n = n + 1 end end
+  return n
+end
+local function send(msg)
+  msg.craftify = true
+  for _, m in ipairs(modems) do pcall(m.transmit, CHANNEL, CHANNEL, msg) end
+end
+local function silence()
+  for _, s in ipairs(speakers) do pcall(s.stop) end
+  send({ kind = "stop" })
+end
 
 local function curPos()
   if S.paused or not S.cur then return S.pos end
@@ -389,6 +412,10 @@ local function analyse(buf)
 end
 
 local function push(buf, gen)
+  if #speakers == 0 then        -- graja same bezprzewodowe: tempo z zegara
+    while S.gen == gen and S.endT - now() > .5 do sleep(.1) end
+    return S.gen == gen
+  end
   local jobs = {}
   for _, s in ipairs(speakers) do
     local okN, name = pcall(peripheral.getName, s)
@@ -416,9 +443,10 @@ local function playTrack(t)
   while S.gen == gen and S.cur == t and not S.paused do
     t.need = idx
     local data = t.chunks[idx]
-    if data and #speakers > 0 then
+    if data and (#speakers > 0 or remotes() > 0) then
       S.buffering = false
-      if warm and t.chunks[idx - 1] then dec(t.chunks[idx - 1]) end
+      local before = warm and t.chunks[idx - 1] or nil
+      if before then dec(before) end
       warm = false
       local buf = dec(data)
       if skip > 0 then
@@ -428,6 +456,7 @@ local function playTrack(t)
       end
       if #buf > 0 then
         local bands = analyse(buf)
+        send({ kind = "play", gen = gen, data = data, before = before, skip = skip, at = math.max(now(), S.endT), volume = S.muted and 0 or cfg.volume })
         if not push(buf, gen) then return end
         local st, len = math.max(now(), S.endT), #buf / RATE
         S.plan[#S.plan + 1] = { start = st, len = len, pos = idx * CHUNK_T + skip / RATE, bands = bands }
@@ -985,7 +1014,7 @@ local function options(x, y, w, h)
     { "Wylacz muzyke za", S.sleepAt and clock(S.sleepAt - now()) or "nigdy", setSleep },
     { "Gdy kolejka pusta", cfg.autoplay and "graj polubione" or "cisza", function() cfg.autoplay = not cfg.autoplay save() end },
     { "Wyczysc kolejke", #S.queue .. " utw.", function() S.queue = {} end },
-    { "Glosniki", S.speakers .. " podl.", findSpeakers },
+    { "Glosniki", S.speakers .. " kabel, " .. remotes() .. " bezprz.", function() findSpeakers() findModems() end },
     { "Serwer", S.net, function() end },
   }
   for i, r in ipairs(rows) do
@@ -1007,7 +1036,7 @@ local function draw()
   -- gorny pas w kolorze okladki
   box(1, 1, W, 2, C.tint)
   put(3, 1, "\14 CRAFTIFY", C.text, C.tint)
-  local info = S.toast and now() < S.toastT and S.toast or S.speakers == 0 and "PODLACZ GLOSNIK!" or S.net
+  local info = S.toast and now() < S.toastT and S.toast or S.speakers + remotes() == 0 and "PODLACZ GLOSNIK!" or S.net
   info = fit(info, W - 18)
   put(W - #info - 1, 1, info, C.text, C.tint)
   win.setCursorPos(1, 2)
@@ -1117,10 +1146,11 @@ end
 
 local function uiThread()
   findSpeakers()
+  findModems()
   findMonitor()
   local tick = os.startTimer(0)
   while true do
-    local ev, a, x, y = os.pullEvent()
+    local ev, a, x, y, msg = os.pullEvent()
     if ev == "timer" and a == tick then
       tick = os.startTimer(.1)
       if S.sleepAt and now() > S.sleepAt then
@@ -1140,8 +1170,12 @@ local function uiThread()
         local q = hits[i]
         if x >= q[1] and x <= q[3] and y >= q[2] and y <= q[4] then q[5](x, y) break end
       end
+    elseif ev == "modem_message" and x == CHANNEL and type(msg) == "table" and msg.craftify and msg.kind == "hi" and msg.id then
+      if not remote[msg.id] then wake() end
+      remote[msg.id] = now()
     elseif ev == "monitor_resize" or ev == "peripheral" or ev == "peripheral_detach" then
       findSpeakers()
+      findModems()
       if not pcall(findMonitor) then mon = nil end
       wake()
     end
@@ -1231,6 +1265,77 @@ local function guard(fn)
     end
   end
 end
+
+-- tryb glosnika: gra to, co nadaje glowny komputer
+local function satellite()
+  findSpeakers()
+  findModems()
+  if #speakers == 0 then return printError("Postaw Speaker przy tym komputerze") end
+  if #modems == 0 then return printError("Zaloz Wireless albo Ender Modem na ten komputer") end
+  if not fs.exists("startup.lua") and not fs.exists("startup") then     -- gra dalej po restarcie
+    pcall(function()
+      local f = fs.open("startup.lua", "w")
+      f.write(("shell.run(%q, 'glosnik')"):format("/" .. shell.getRunningProgram()))
+      f.close()
+    end)
+  end
+  term.clear()
+  term.setCursorPos(1, 1)
+  print("CRAFTIFY: bezprzewodowy glosnik")
+  print("Czekam na muzyke. Ctrl+T = koniec")
+  local queue, gen, dec, endT = {}, nil, nil, 0
+  local function listen()
+    while true do
+      local _, _, ch, _, m = os.pullEvent("modem_message")
+      if ch == CHANNEL and type(m) == "table" and m.craftify then
+        if m.kind == "stop" then
+          queue, gen, endT = {}, nil, 0
+          S.gen = S.gen + 1
+          for _, s in ipairs(speakers) do pcall(s.stop) end
+          wake()
+        elseif m.kind == "play" and type(m.data) == "string" and #m.data > 0 then
+          queue[#queue + 1] = m
+          wake()
+        end
+      end
+    end
+  end
+  local function play()
+    while true do
+      local m = table.remove(queue, 1)
+      if not m then os.pullEvent("craftify_wake")
+      else
+        local mine, skip = S.gen, tonumber(m.skip) or 0
+        if gen ~= m.gen then gen, dec = m.gen, dfpwm.make_decoder() if m.before then dec(m.before) end end
+        local buf = dec(m.data)
+        if skip > 0 then
+          local b = {}
+          for i = skip + 1, #buf do b[#b + 1] = buf[i] end
+          buf = b
+        end
+        local at = tonumber(m.at) or 0
+        if endT < now() and at > now() then sleep(at - now()) end       -- dolacza w rytm
+        if #buf > 0 and S.gen == mine and at + #buf / RATE > now() then
+          cfg.volume = clamp(tonumber(m.volume) or 1, 0, 3)
+          if push(buf, mine) then endT = math.max(now(), endT) + #buf / RATE end
+        end
+      end
+    end
+  end
+  local function hello()
+    while true do send({ kind = "hi", id = os.getComputerID() }) sleep(4) end
+  end
+  local function plug()
+    while true do
+      local ev = os.pullEvent()
+      if ev == "peripheral" or ev == "peripheral_detach" then findSpeakers() findModems() wake() end
+    end
+  end
+  local _, e = pcall(parallel.waitForAny, guard(listen), guard(play), guard(hello), guard(plug))
+  for _, s in ipairs(speakers) do pcall(s.stop) end
+  if not tostring(e):find("Terminated") then printError(e) end
+end
+if ARGS[1] == "glosnik" then return satellite() end
 
 if not http or not http.websocket then
   printError("HTTP/WebSocket jest wylaczone w ustawieniach CC: Tweaked")
