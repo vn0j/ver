@@ -14,6 +14,7 @@ local SERVERS = {
   "wss://us-ky.youcube.knijn.one",
   "wss://youcube.madefor.cc/",
 }
+local IPOD = "https://ipod-2to6magyna-uc.a.run.app/?v=2.1"   -- serwer z github.com/terreng/computercraft-streaming-music
 local SAVE = "craftify.json"
 local CHUNK = 4096                   -- bajty w paczce (serwer YouCube)
 local RATE = 48000
@@ -42,10 +43,19 @@ local function wake() os.queueEvent("craftify_wake") end
 local function clamp(v, a, b) return math.max(a, math.min(b, v)) end
 local function toast(s) S.toast, S.toastT = s, now() + 4 end
 
+-- JSON z UTF-8 (rosyjskie i polskie litery w tytulach)
+local function json(x)
+  local ok, s = pcall(textutils.serializeJSON, x, { unicode_strings = true })
+  return ok and s or textutils.serializeJSON(x)
+end
+local function utf(s)            -- znaki z klawiatury CC -> UTF-8
+  if not s or utf8.len(s) then return s end
+  return (s:gsub("[\128-\255]", function(c) return utf8.char(c:byte()) end))
+end
 local function save()
   pcall(function()
     local f = fs.open(SAVE, "w")
-    if f then f.write(textutils.serializeJSON(cfg)) f.close() end
+    if f then f.write(json(cfg)) f.close() end
   end)
 end
 local function load_()
@@ -69,6 +79,12 @@ local PL = {
   [0x160]="S",[0x161]="s",[0x17D]="Z",[0x17E]="z",[0x10C]="C",[0x10D]="c",[0x2013]="-",[0x2014]="-",
   [0x2018]="'",[0x2019]="'",[0x201C]='"',[0x201D]='"',[0x201E]='"',[0x2026]="...",[0x2022]="\7",
 }
+-- rosyjskie litery -> lacinskie (czcionka CC nie ma cyrylicy)
+do
+  local low = { "a","b","v","g","d","e","zh","z","i","j","k","l","m","n","o","p","r","s","t","u","f","h","c","ch","sh","sch","","y","","e","yu","ya" }
+  for i, v in ipairs(low) do PL[0x42F + i], PL[0x40F + i] = v, v:sub(1, 1):upper() .. v:sub(2) end
+  PL[0x451], PL[0x401], PL[0x456], PL[0x406], PL[0x457], PL[0x407], PL[0x454], PL[0x404] = "e", "E", "i", "I", "yi", "Yi", "ye", "Ye"
+end
 -- UTF-8 -> znaki, ktore umie monitor
 local function clean(s)
   s = tostring(s or "")
@@ -161,7 +177,7 @@ end
 local function remember(t)
   if not t.vid then return end
   for i = #cfg.history, 1, -1 do if cfg.history[i].id == t.vid then table.remove(cfg.history, i) end end
-  table.insert(cfg.history, 1, { id = t.vid, title = t.title })
+  table.insert(cfg.history, 1, { id = t.vid, title = utf(t.title) })
   while #cfg.history > 50 do table.remove(cfg.history) end
   save()
 end
@@ -237,7 +253,7 @@ local function like(t)
   if not t or not t.vid then return end
   local i = likedAt(t.vid)
   if i then table.remove(cfg.liked, i) toast("Usunieto z polubionych")
-  else table.insert(cfg.liked, 1, { id = t.vid, title = t.title }) toast("Dodano do polubionych") end
+  else table.insert(cfg.liked, 1, { id = t.vid, title = utf(t.title) }) toast("Dodano do polubionych") end
   save()
 end
 local function setSleep()
@@ -279,11 +295,72 @@ local function unb64(s)
   return table.concat(out)
 end
 
+local function httpGet(url, bin, limit)
+  local ok, r = pcall(http.get, { url = url, binary = bin, timeout = limit or 15, headers = url:find("youtube%.com") and { Cookie = "SOCS=CAI" } or nil })
+  if not ok or not r then return nil end
+  local good, d = pcall(r.readAll)
+  pcall(r.close)
+  return good and d or nil
+end
+local function encode(s) return textutils.urlEncode(s) end
+
+
+local function unjson(x) local ok, v = pcall(textutils.unserializeJSON, x or "") return ok and v or nil end
+-- lista piosenek z linku: playlista/album/utwor Spotify albo playlista YouTube
+local function readList(q)
+  local out = {}
+  for _, kind in ipairs({ "playlist", "album", "track", "artist" }) do
+    local id = q:find("spotify") and (q:match("/" .. kind .. "/(%w+)") or q:match(":" .. kind .. ":(%w+)"))
+    if id then
+      local page = httpGet("https://open.spotify.com/embed/" .. kind .. "/" .. id) or ""
+      local d = unjson(page:match('<script id="__NEXT_DATA__"[^>]*>(.-)</script>'))
+      local ok, e = pcall(function() return d.props.pageProps.state.data.entity end)
+      if not ok or type(e) ~= "table" then return out, true end
+      local function one(title, artist)
+        if type(title) == "string" then
+          local name = (type(artist) == "string" and artist ~= "" and artist:gsub("\194\160", " ") .. " - " or "") .. title
+          out[#out + 1] = { q = name, title = name }
+        end
+      end
+      if kind == "track" then one(e.name or e.title, e.artists and e.artists[1] and e.artists[1].name)
+      else for _, t in ipairs(e.trackList or {}) do one(t.title, t.subtitle) end end
+      return out, true
+    end
+  end
+  local list = q:match("youtu") and q:match("[?&]list=([%w_%-]+)")
+  if not list or list:match("^RD") then return out, false end
+  local page = httpGet("https://www.youtube.com/playlist?list=" .. list, false, 30) or ""
+  local pos, seen = 1, {}
+  while #out < 300 do
+    local _, b, title = page:find('"lockupMetadataViewModel":{"title":{"content":"(.-)"[,}]', pos)
+    if not b then break end
+    local _, c, id = page:find('"contentId":"([%w_%-]+)","contentType":"LOCKUP_CONTENT_TYPE_VIDEO"', b)
+    if not c then break end
+    if not seen[id] then
+      seen[id] = true
+      out[#out + 1] = { q = "https://www.youtube.com/watch?v=" .. id, title = unjson('"' .. title .. '"'), id = id }
+    end
+    pos = c
+  end
+  return out, true
+end
+-- pierwszy film z wyszukiwarki YouTube
+local function search(q)
+  local page = httpGet("https://www.youtube.com/results?search_query=" .. textutils.urlEncode(q), false, 30) or ""
+  local _, b, id = page:find('"videoRenderer":{"videoId":"([%w_%-]+)"')
+  if id then
+    local title = page:sub(b, b + 6000):match('"title":{"runs":%[{"text":"(.-)"}%]')
+    return id, title and unjson('"' .. title .. '"')
+  end
+  local d = unjson(httpGet(IPOD .. "&search=" .. textutils.urlEncode(q), false, 30))
+  if type(d) == "table" and type(d[1]) == "table" and type(d[1].id) == "string" and d[1].type ~= "playlist" then return d[1].id, d[1].name end
+end
+
 local function wanted(t) return t == S.cur or t == S.queue[1] end
 -- wysyla pytanie i czeka na odpowiedz o danej nazwie; nil = zerwane, przerwane albo za dlugo
 local function ask(t, msg, want, limit)
   if not connect() then return nil, "offline" end
-  if not pcall(ws.send, textutils.serializeJSON(msg)) then closeWs() return nil, "send" end
+  if not pcall(ws.send, json(msg)) then closeWs() return nil, "send" end
   local stop = now() + limit
   while now() < stop do
     local ok, data, bin = pcall(ws.receive, 1)
@@ -309,18 +386,81 @@ local function giveUp(t, why)
   else for i, q in ipairs(S.queue) do if q == t then table.remove(S.queue, i) break end end end
 end
 
+local function expand(t)          -- podmienia link do listy na piosenki z niej
+  local items, isList = readList(t.q)
+  if not isList then return false end
+  if not wanted(t) then return true end
+  if #items == 0 then giveUp(t, "nie moge otworzyc listy, moze prywatna") return true end
+  if cfg.shuffle then for i = #items, 2, -1 do local j = math.random(i) items[i], items[j] = items[j], items[i] end end
+  local cur, at = t == S.cur, 1
+  if not cur then
+    for i, q in ipairs(S.queue) do if q == t then table.remove(S.queue, i) at = i break end end
+  end
+  for i = cur and 2 or 1, #items do
+    table.insert(S.queue, at, newTrack(items[i].q, items[i].title, items[i].id))
+    at = at + 1
+  end
+  if #items > 1 then toast("Dodano " .. #items .. " utworow") end
+  if cur then
+    local paused = S.paused
+    start(newTrack(items[1].q, items[1].title, items[1].id))
+    S.paused = paused
+  end
+  wake()
+  return true
+end
+
+-- caly utwor naraz, jednym pobraniem
+local function download(t)
+  t.status = "Pobieram..."
+  local data
+  parallel.waitForAny(
+    function() data = httpGet(IPOD .. "&id=" .. textutils.urlEncode(t.vid), true, 60) end,
+    function() repeat sleep(.5) until not wanted(t) end)
+  if not data or #data < 6000 then return false end
+  local n = 0
+  for i = 1, #data, CHUNK do t.chunks[n] = data:sub(i, i + CHUNK - 1) n = n + 1 end
+  t.full, t.total, t.id, t.status = true, n, t.vid, nil
+  if t == S.cur then remember(t) end
+  wake()
+  return true
+end
+
 local function resolve(t)
   t.status = "Szukam..."
+  if not t.vid then
+    if not t.checked then
+      if expand(t) then return end
+      t.checked = true
+    end
+    local id, title
+    if t.q:match("youtu") and t.q:match("^%S+$") then
+      id = t.q:match("[?&]v=([%w_%-]+)") or t.q:match("youtu%.be/([%w_%-]+)") or t.q:match("/shorts/([%w_%-]+)")
+    elseif not t.q:match("^https?://") then id, title = search(t.q) end
+    if not wanted(t) then return end
+    if id and #id == 11 then t.vid = id end
+    if title and not t.title then t.title = clean(title) end
+  end
+  if t.vid and not t.tried then
+    if not t.title then
+      local d = unjson(httpGet("https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D" .. t.vid))
+      if type(d) == "table" and type(d.title) == "string" then t.title = clean(d.title) end
+    end
+    if download(t) then return end
+    if not wanted(t) then return end
+    t.tried = true              -- zapasowo serwer YouCube
+  end
+  t.status = "Serwer zapasowy..."
   local m, why, text = ask(t, { action = "request_media", url = linkOf(t) }, "media", 90)
   if not m then
     if why == "cancel" then return end
     if why == "offline" then sleep(3) return end
     t.fails = t.fails + 1
-    if why == "server" or t.fails >= 3 then giveUp(t, text) else sleep(1) end
+    if why == "server" or t.fails >= 4 then giveUp(t, text) else sleep(3) end
     return
   end
   if type(m.id) ~= "string" then return giveUp(t, "zla odpowiedz serwera") end
-  t.id, t.title, t.views, t.status = m.id, clean(m.title or t.q), tonumber(m.view_count), nil
+  t.id, t.title, t.views, t.status = m.id, t.title or clean(m.title or t.q), tonumber(m.view_count), nil
   if m.id:match("^[%w_%-]+$") and #m.id == 11 then t.vid = m.id end
   if type(m.playlist_videos) == "table" and not t.listed then
     t.listed = true
@@ -362,6 +502,7 @@ end
 local function work(t, ahead)
   if not t or t.err then return false end
   if not t.id then resolve(t) return true end
+  if t.full then return false end
   local from = t.need
   local top = math.min(from + ahead, (t.total or 1e9) - 1)
   local miss
@@ -376,7 +517,7 @@ local function work(t, ahead)
   return false
 end
 local function netThread()
-  connect()
+  S.net = "Gotowe"
   while true do
     if not work(S.cur, AHEAD) and not (S.cur and work(S.queue[1], 20)) then
       os.pullEvent("craftify_wake")
@@ -478,7 +619,7 @@ end
 local function playThread()
   while true do
     local t = S.cur
-    if t and t.id and not S.paused then playTrack(t) else os.pullEvent("craftify_wake") end
+    if t and t.id and not S.paused then if t.full then remember(t) end playTrack(t) else os.pullEvent("craftify_wake") end
   end
 end
 
@@ -768,17 +909,8 @@ local function render(w, h, get, cw, ch)
   return { rows = rows, pal = pal, tint = mixc(hex(best[1], best[2], best[3]), .55, 0x121212), w = cw, h = ch }
 end
 
-local function httpGet(url, bin)
-  local ok, r = pcall(http.get, { url = url, binary = bin, timeout = 15 })
-  if not ok or not r then return nil end
-  local good, d = pcall(r.readAll)
-  pcall(r.close)
-  return good and d or nil
-end
-local function encode(s) return textutils.urlEncode(s) end
-
 local function getLyrics(t)
-  local name = t.title:gsub("%b()", ""):gsub("%b[]", ""):gsub("%s+", " ")
+  local name = (t.q:match("^https?:") and t.title or t.q):gsub("%b()", ""):gsub("%b[]", ""):gsub("%s+", " ")
   local d = httpGet("https://lrclib.net/api/search?q=" .. encode(name))
   local ok, list = pcall(textutils.unserializeJSON, d or "")
   if not ok or type(list) ~= "table" then return {} end
@@ -1197,7 +1329,7 @@ CMD.prev, CMD.mute, CMD.loop, CMD.shuffle = prevTrack, setMute, setLoop, setShuf
 CMD.vol = function(s) if tonumber(s) then setVolume(tonumber(s)) else print("Przyklad: /vol 1.5") end end
 CMD.like = function() like(S.cur) end
 CMD.clear = function() S.queue = {} end
-CMD.first = function(s) if s ~= "" then add(s, nil, nil, true) end end
+CMD.first = function(s) if s ~= "" then add(utf(s), nil, nil, true) end end
 CMD.seek = function(s)
   local m, q = s:match("^(%d+):(%d+)$")
   local v = m and m * 60 + q or tonumber(s)
@@ -1206,7 +1338,7 @@ end
 CMD.save = function(s)
   if s == "" then return print("Podaj nazwe") end
   local l = {}
-  local function one(t) if t then l[#l + 1] = { q = linkOf(t), title = t.title, id = t.vid } end end
+  local function one(t) if t then l[#l + 1] = { q = linkOf(t), title = utf(t.title), id = t.vid } end end
   one(S.cur)
   for _, t in ipairs(S.queue) do one(t) end
   cfg.lists[s] = l
@@ -1244,7 +1376,7 @@ local function consoleThread()
       if c then
         if CMD[c:lower()] then CMD[c:lower()](rest_) else print("Nie znam /" .. c .. ", zobacz /help") end
       else
-        add(s)
+        add(utf(s))
         print("Dodano: " .. s)
       end
     end
